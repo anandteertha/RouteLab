@@ -1,0 +1,18 @@
+# Architecture
+
+```text
+endpoint kernel A --TUN A--> reader A --+
+                                      +--> bounded FIFO --> one worker --> policy/TTL --> TUN B or A
+endpoint kernel B --TUN B--> reader B --+                         +--> ICMP return route
+                                                control thread --> atomic counters / flow shards
+```
+
+The main thread reads configuration, compiles policy, temporarily enters each target namespace to open an exclusive `IFF_TUN|IFF_NO_PI` descriptor, restores its original namespace, sets address/MTU/up with checked `ip` argument vectors, binds the control socket, then starts the worker and readers. `UniqueFd` owns each descriptor; `TunDevice` is move-only. The TUN descriptor retains its namespace association after the setup thread returns to its original namespace. A failure before threading destroys already opened descriptors and leaves no worker. The exclusive TUN flag prevents silently attaching to another process's interface.
+
+Each reader polls one nonblocking TUN and copies a complete datagram into one `Packet` vector. It records a `steady_clock` timestamp immediately after read. The packet is moved into a FIFO whose capacity is a packet count. The worker alone pops, validates IPv4, records flow stats, checks TTL/filter/route/MTU, decrements TTL and repairs the header checksum, then writes the whole datagram to the selected TUN. There is one buffer allocation and one copy from reader scratch to owned packet storage. The transport bytes and checksum are unchanged because addresses are unchanged. Two readers race for queue insertion, so ordering across ingress interfaces is unspecified. Per-ingress order follows the reader's sequence unless drops occur; there is one worker and no parallel reordering after enqueue.
+
+`drop_new` rejects arriving packets at full capacity. `wait` blocks a reader until capacity appears or close occurs. Under `wait`, kernel TUN output queues may fill, and the endpoint kernel can experience backpressure or drops outside RouteLab. The queue high water is an observed maximum. At stop, `Close()` discards queued packets and wakes blocked producers and the worker. Readers use 50 ms polls; TUN writes use at most ten 10 ms readiness waits. The control thread polls both listening and client sockets at 50 ms intervals and handles one bounded command per connection. Main joins every thread, closes descriptors through RAII and removes only its successfully bound socket. Shutdown latency depends on scheduler delays but has no unbounded queue or socket wait in the code.
+
+The control thread reads atomic counters and lock protected histogram/flow data. `queue_residence_ns` runs from the reader's post-read timestamp to worker pop. `ingress_to_egress_ns` runs from that same timestamp to a successful complete TUN write. The latter includes queue wait and processing, but excludes endpoint kernel, wire and application time. Benchmark one-way latency starts immediately before UDP `sendto` and ends immediately after receiver `recvfrom` in the other namespace; both use the same system monotonic epoch. The base-two histogram's p-values are lower bucket bounds and should not be compared as exact quantiles with benchmark sample quantiles.
+
+ICMP time exceeded, network unreachable, and fragmentation needed errors are synthesized by the worker, quoted with the original 20-byte header and up to eight payload bytes, routed back through policy, suppressed for ICMP errors and invalid source/destination classes, and limited to ten generated attempts per second. The configured `router_ip` supplies the source. A missing return route suppresses the response. The generated ICMP bypasses the incoming queue and is not counted as a forwarded packet.

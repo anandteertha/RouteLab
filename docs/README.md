@@ -1,8 +1,6 @@
-# Docs index
+# Documentation index
 
-- `design.md`: architecture and pipeline model
-- `config.md`: JSON config schema
-- `quickstart-linux.md`: local run workflow (namespaces)
-- `observability.md`: logs/metrics/CLI plan
-- `testing.md`: integration test approach
-- `performance.md`: profiling + optimization notes
+- [Architecture](architecture.md), [design decisions](design-decisions.md), [configuration](config.md)
+- [Testing](testing.md), [experiment](experiments.md), [observability](observability.md)
+- [Learning guide](learning-guide.md), [theory](../theory.md), [interview notes](../interview.md)
+- [References](references.md), [verification report](verification-report.md)

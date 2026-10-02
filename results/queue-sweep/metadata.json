@@ -1,0 +1,23 @@
+{
+  "platform": "Linux LAPTOP-O35J2QAU 6.6.87.2-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Thu Jun  5 18:30:46 UTC 2025 x86_64 x86_64 x86_64 GNU/Linux",
+  "cpu_model": "13th Gen Intel(R) Core(TM) i5-1334U",
+  "logical_cpus": 12,
+  "python_version": "3.12.3",
+  "daemon_sha256": "54cbaf8f6e008e7a9c9b5cea2add810a295a85108c75339472c7bc9161322725",
+  "duration_s": 2.0,
+  "warmup_s": 0.25,
+  "packet_size_bytes": 256,
+  "rates_pps": [
+    400,
+    900,
+    1800
+  ],
+  "capacities_packets": [
+    8,
+    64,
+    256
+  ],
+  "trials": 2,
+  "service_delay_us": 1000,
+  "notes": "One-way process-to-process monotonic timestamps; same Linux kernel. Artificial service delay if nonzero. No wire latency claim."
+}

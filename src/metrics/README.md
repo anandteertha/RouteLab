@@ -1,1 +1,3 @@
-This directory contains small, dependency-free telemetry helpers used by `routelabd`.
+# Metrics
+
+`Log2Histogram` is a lock protected, base-two bucket approximation. Its reported percentile values are lower bounds of the buckets containing the ranked observations, not exact values.

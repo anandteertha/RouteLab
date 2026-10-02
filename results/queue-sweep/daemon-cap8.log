@@ -1,0 +1,7 @@
+ts=1790955744459978119 level=INFO event=boot msg="routelabd starting"
+ts=1790955744467957780 level=INFO event=policy_loaded tuns=2 routes=2 filters=0
+ts=1790955744491839232 level=INFO event=pipeline_started tuns=2 capacity=8 policy=drop_new
+ts=1790955744494142345 level=INFO event=running
+ts=1790955773160654601 level=INFO event=pipeline_summary rx=13965 tx=8703 queue_drop=5256 shutdown_drop=0
+ts=1790955773163709446 level=INFO event=stopped
+ts=1790955773207681409 level=INFO event=exit code=0

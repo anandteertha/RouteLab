@@ -28,6 +28,7 @@ int UniqueFd::release() {
 }
 
 void UniqueFd::reset(int fd) {
+  if (fd_ == fd) return;
   if (fd_ >= 0) {
 #if defined(ROUTELAB_LINUX)
     ::close(fd_);

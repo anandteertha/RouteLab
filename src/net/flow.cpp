@@ -46,8 +46,14 @@ bool ParseCidr(const std::string& s, Cidr* out) {
   std::string ip = (slash == std::string::npos) ? s : s.substr(0, slash);
   int prefix = 32;
   if (slash != std::string::npos) {
-    prefix = std::stoi(s.substr(slash + 1));
-    if (prefix < 0 || prefix > 32) return false;
+    const auto part = s.substr(slash + 1);
+    if (part.empty() || part.size() > 2) return false;
+    prefix = 0;
+    for (char c : part) {
+      if (c < '0' || c > '9') return false;
+      prefix = prefix * 10 + c - '0';
+    }
+    if (prefix > 32) return false;
   }
   uint32_t be_ip = 0;
   if (!ParseIp4(ip, &be_ip)) return false;
@@ -55,6 +61,7 @@ bool ParseCidr(const std::string& s, Cidr* out) {
   uint32_t mask_h = (prefix == 0) ? 0 : (0xFFFFFFFFu << (32 - prefix));
   uint32_t mask_be = htonl(mask_h);
 
+  if ((be_ip & mask_be) != be_ip) return false;
   out->net_be = be_ip;
   out->mask_be = mask_be;
   out->prefix = prefix;

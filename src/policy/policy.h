@@ -8,14 +8,16 @@
 
 namespace routelab {
 
+/** Stable decision reason for a rejected original datagram. */
 enum class DropReason {
-  none = 0,
-  parse_error,
-  filter_drop,
-  no_route,
-  tx_error,
+  none = 0, ///< Accepted by policy.
+  parse_error, ///< Invalid or unsupported IPv4 format.
+  filter_drop, ///< Matched explicit destination filter.
+  no_route, ///< No matching destination prefix.
+  tx_error, ///< Egress write failed or was short.
 };
 
+/** Return a stable human-readable reason token. */
 inline const char* ToString(DropReason r) {
   switch (r) {
     case DropReason::none: return "none";
@@ -27,44 +29,41 @@ inline const char* ToString(DropReason r) {
   return "unknown";
 }
 
+/** Immutable result from destination-only policy evaluation. */
 struct PolicyResult {
-  bool drop = false;
-  DropReason reason = DropReason::none;
-  int out_if = -1;
+  bool drop = false; ///< True means no egress write of the original.
+  DropReason reason = DropReason::none; ///< Reason when drop is true.
+  int out_if = -1; ///< Index into Config::tuns on accepted results.
 
-  // Rewrites (in-place updates to packet bytes are applied by caller using these fields).
-  bool rewrite_dst = false;
-  uint32_t new_dst_be = 0;
 };
 
+/** Compiled static filters and longest-prefix routes; read-only after Load. */
 class Policy {
  public:
+  /** Validate names/prefixes and compile routes; false on unsupported rewrite. */
   bool Load(const Config& cfg);
 
-  // Evaluate based on destination IP (BE) and return decision.
+  /** Evaluate destination in in_addr byte representation. Thread-safe after Load. */
   PolicyResult Evaluate(uint32_t dst_be) const;
 
-  // Lookup an output interface index by tun name.
+  /** Resolve configured egress name, returning -1 if absent. */
   int TunIndexByName(const std::string& name) const;
 
  private:
+  /** Compiled destination filter entry. */
   struct Filter {
-    Cidr cidr;
-    bool drop = false;
+    Cidr cidr; ///< Canonical match prefix.
+    bool drop = false; ///< True suppresses original silently.
   };
-  struct Rewrite {
-    Cidr cidr;
-    uint32_t new_dst_be = 0;
-  };
+  /** Compiled destination route entry. */
   struct Route {
-    Cidr cidr;
-    int out_if = -1;
+    Cidr cidr; ///< Canonical route prefix.
+    int out_if = -1; ///< Config::tuns index.
   };
 
-  std::vector<std::string> tun_names_;
-  std::vector<Filter> filters_;
-  std::vector<Rewrite> rewrites_;
-  std::vector<Route> routes_;
+  std::vector<std::string> tun_names_; ///< Egress index lookup names.
+  std::vector<Filter> filters_; ///< Filters in config order.
+  std::vector<Route> routes_; ///< Descending prefix length for first-match lookup.
 };
 
 }  // namespace routelab

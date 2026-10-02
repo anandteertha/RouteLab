@@ -2,23 +2,30 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 
 namespace routelab {
 namespace {
 
+/** Cursor over one immutable JSON text; recursion is capped at 64 containers. */
 struct P {
-  const char* s;
-  size_t n;
-  size_t i = 0;
+  const char* s; ///< Borrowed input bytes.
+  size_t n; ///< Input size in bytes.
+  size_t i = 0; ///< Current byte offset, at most n after valid token reads.
+  unsigned depth = 0; ///< Nested arrays/objects on current parse path.
 
+  /** Inspect next byte, yielding a sentinel at end. */
   char peek() const { return i < n ? s[i] : '\0'; }
+  /** Consume one byte, yielding a sentinel at end. */
   char get() { return i < n ? s[i++] : '\0'; }
+  /** Skip ASCII JSON whitespace before another token. */
   void ws() {
     while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) i++;
   }
 };
 
+/** Construct a first-error result at the current byte offset. */
 static JsonParseResult err(P& p, const char* msg) {
   JsonParseResult r;
   r.error = msg;
@@ -26,8 +33,10 @@ static JsonParseResult err(P& p, const char* msg) {
   return r;
 }
 
+/** Recursively dispatch one JSON value. */
 static JsonParseResult parse_value(P& p);
 
+/** Decode quoted bytes and supported escapes; reject raw controls. */
 static JsonParseResult parse_string(P& p) {
   if (p.get() != '"') return err(p, "expected string");
   std::string out;
@@ -50,6 +59,7 @@ static JsonParseResult parse_string(P& p) {
         default: return err(p, "unsupported escape");
       }
     } else {
+      if (static_cast<unsigned char>(c) < 0x20) return err(p, "control character in string");
       out.push_back(c);
     }
   }
@@ -58,20 +68,29 @@ static JsonParseResult parse_string(P& p) {
   return r;
 }
 
+/** Decode a finite token into signed integer or floating JSON variant. */
 static JsonParseResult parse_number(P& p) {
   size_t start = p.i;
   if (p.peek() == '-') p.get();
   bool is_float = false;
-  while (std::isdigit(static_cast<unsigned char>(p.peek()))) p.get();
+  if (p.peek() == '0') {
+    p.get();
+    if (std::isdigit(static_cast<unsigned char>(p.peek()))) return err(p, "leading zero");
+  } else {
+    if (!std::isdigit(static_cast<unsigned char>(p.peek()))) return err(p, "expected digit");
+    while (std::isdigit(static_cast<unsigned char>(p.peek()))) p.get();
+  }
   if (p.peek() == '.') {
     is_float = true;
     p.get();
+    if (!std::isdigit(static_cast<unsigned char>(p.peek()))) return err(p, "expected fraction digit");
     while (std::isdigit(static_cast<unsigned char>(p.peek()))) p.get();
   }
   if (p.peek() == 'e' || p.peek() == 'E') {
     is_float = true;
     p.get();
     if (p.peek() == '+' || p.peek() == '-') p.get();
+    if (!std::isdigit(static_cast<unsigned char>(p.peek()))) return err(p, "expected exponent digit");
     while (std::isdigit(static_cast<unsigned char>(p.peek()))) p.get();
   }
 
@@ -88,11 +107,12 @@ static JsonParseResult parse_number(P& p) {
   std::string tmp(sv);
   char* end = nullptr;
   double dv = std::strtod(tmp.c_str(), &end);
-  if (!end || *end != '\0') return err(p, "bad float");
+  if (!end || *end != '\0' || !std::isfinite(dv)) return err(p, "bad float");
   r.value.v = dv;
   return r;
 }
 
+/** Consume an exact JSON literal at the current cursor, if present. */
 static bool match_kw(P& p, const char* kw) {
   size_t j = 0;
   while (kw[j]) {
@@ -103,7 +123,9 @@ static bool match_kw(P& p, const char* kw) {
   return true;
 }
 
+/** Parse an ordered array and enforce the nesting cap. */
 static JsonParseResult parse_array(P& p) {
+  if (++p.depth > 64) return err(p, "nesting too deep");
   if (p.get() != '[') return err(p, "expected '['");
   Json::Array arr;
   p.ws();
@@ -111,6 +133,7 @@ static JsonParseResult parse_array(P& p) {
     p.get();
     JsonParseResult r;
     r.value.v = std::move(arr);
+    --p.depth;
     return r;
   }
   while (true) {
@@ -125,10 +148,13 @@ static JsonParseResult parse_array(P& p) {
   }
   JsonParseResult r;
   r.value.v = std::move(arr);
+  --p.depth;
   return r;
 }
 
+/** Parse object members, rejecting duplicate names and excess nesting. */
 static JsonParseResult parse_object(P& p) {
+  if (++p.depth > 64) return err(p, "nesting too deep");
   if (p.get() != '{') return err(p, "expected '{'");
   Json::Object obj;
   p.ws();
@@ -136,6 +162,7 @@ static JsonParseResult parse_object(P& p) {
     p.get();
     JsonParseResult r;
     r.value.v = std::move(obj);
+    --p.depth;
     return r;
   }
   while (true) {
@@ -148,7 +175,8 @@ static JsonParseResult parse_object(P& p) {
     p.ws();
     auto v = parse_value(p);
     if (!v) return v;
-    obj.emplace(std::get<std::string>(k.value.v), std::move(v.value));
+    if (!obj.emplace(std::get<std::string>(k.value.v), std::move(v.value)).second)
+      return err(p, "duplicate key");
     p.ws();
     char c = p.get();
     if (c == '}') break;
@@ -156,9 +184,11 @@ static JsonParseResult parse_object(P& p) {
   }
   JsonParseResult r;
   r.value.v = std::move(obj);
+  --p.depth;
   return r;
 }
 
+/** Select a parser after whitespace and require a known JSON token. */
 static JsonParseResult parse_value(P& p) {
   p.ws();
   char c = p.peek();

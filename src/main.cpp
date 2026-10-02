@@ -4,12 +4,15 @@
 #include <csignal>
 #include <string>
 
+/** Signal handler's borrowed application instance; set before handlers install. */
 static routelab::App* g_app = nullptr;
 
+/** Request cancellation without doing resource cleanup inside a signal handler. */
 static void handle_signal(int) {
   if (g_app) g_app->RequestStop();
 }
 
+/** Launch one configured daemon and map startup failures to process exit codes. */
 int main(int argc, char** argv) {
   routelab::Log::Init();
   routelab::Log::Info("event=boot msg=\"routelabd starting\"");

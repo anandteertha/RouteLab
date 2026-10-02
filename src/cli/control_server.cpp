@@ -1,177 +1,129 @@
 #include "cli/control_server.h"
-
 #include "net/flow.h"
 #include "util/log.h"
-
+#include <algorithm>
+#include <sstream>
 #if defined(ROUTELAB_LINUX)
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-#include <cerrno>
-#include <cstring>
 #endif
 
-#include <sstream>
-
 namespace routelab {
-
-ControlServer::ControlServer(const std::string& sock_path, const Config& cfg, const Policy& policy,
-                             const Telemetry& tel, const FlowTable& flows, std::atomic<bool>& stop_flag)
-    : sock_path_(sock_path), cfg_(cfg), policy_(policy), tel_(tel), flows_(flows), stop_(stop_flag) {}
-
+ControlServer::ControlServer(const std::string& path, const Config& cfg, const Policy& policy,
+                            const Telemetry& tel, const FlowTable& flows, std::atomic<bool>& stop)
+  : sock_path_(path), cfg_(cfg), policy_(policy), tel_(tel), flows_(flows), stop_(stop) {}
 ControlServer::~ControlServer() { Stop(); }
 
 bool ControlServer::Start() {
 #if !defined(ROUTELAB_LINUX)
-  Log::Warn("event=control_disabled msg=\"not supported on this platform\"");
-  return true;
+  return false;
 #else
-  th_ = std::thread([this] { ThreadMain(); });
+  if (sock_path_.empty() || sock_path_.size() >= sizeof(sockaddr_un::sun_path)) return false;
+  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (listen_fd_ < 0) return false;
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, sock_path_.c_str(), sock_path_.size() + 1);
+  if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    Log::Error("event=control_bind_failed path=\"%s\" err=\"%s\"", sock_path_.c_str(), std::strerror(errno));
+    ::close(listen_fd_); listen_fd_ = -1;
+    return false;
+  }
+  bound_ = true;
+  if (::listen(listen_fd_, 8) != 0) { Stop(); return false; }
+  try { th_ = std::thread([this] { ThreadMain(); }); }
+  catch (...) { Stop(); return false; }
   return true;
 #endif
 }
 
 void ControlServer::Stop() {
-#if defined(ROUTELAB_LINUX)
-  if (listen_fd_ >= 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-  }
-#endif
+  stopping_.store(true);
   if (th_.joinable()) th_.join();
+#if defined(ROUTELAB_LINUX)
+  if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+  if (bound_) { ::unlink(sock_path_.c_str()); bound_ = false; }
+#endif
 }
 
 std::string ControlServer::HandleCommand(const std::string& line) {
-  std::istringstream iss(line);
-  std::string cmd;
-  iss >> cmd;
-  if (cmd == "help" || cmd.empty()) {
-    return "commands: help stats drops hist flows routes quit\n";
+  std::istringstream input(line);
+  std::string command;
+  input >> command;
+  std::ostringstream out;
+  if (command == "help" || command.empty()) return "commands: help stats drops hist flows routes quit\n";
+  if (command == "stats") {
+    out << "rx_packets=" << tel_.rx_packets << " rx_bytes=" << tel_.rx_bytes << '\n'
+        << "tx_packets=" << tel_.tx_packets << " tx_bytes=" << tel_.tx_bytes << '\n'
+        << "queue_current=" << tel_.queue_current << " queue_high_water=" << tel_.queue_high_water << '\n'
+        << "read_error=" << tel_.read_error << " write_error=" << tel_.write_error << '\n'
+        << "icmp_generated=" << tel_.icmp_generated << " icmp_suppressed=" << tel_.icmp_suppressed << '\n';
+    out << "flow_table_overflow=" << flows_.Overflow() << '\n';
+    return out.str();
   }
-  if (cmd == "stats") {
-    std::ostringstream ss;
-    ss << "rx_packets=" << tel_.rx_packets.load() << " rx_bytes=" << tel_.rx_bytes.load() << "\n";
-    ss << "tx_packets=" << tel_.tx_packets.load() << " tx_bytes=" << tel_.tx_bytes.load() << "\n";
-    return ss.str();
+  if (command == "drops") {
+    out << "drop_parse_error=" << tel_.drop_parse_error << " drop_options=" << tel_.drop_options
+        << " drop_fragment=" << tel_.drop_fragment << '\n'
+        << "drop_filter=" << tel_.drop_filter << " drop_no_route=" << tel_.drop_no_route
+        << " drop_ttl=" << tel_.drop_ttl << " drop_mtu=" << tel_.drop_mtu << '\n'
+        << "drop_queue=" << tel_.drop_queue << " drop_shutdown=" << tel_.drop_shutdown
+        << " drop_tx_error=" << tel_.drop_tx_error << '\n';
+    return out.str();
   }
-  if (cmd == "drops") {
-    std::ostringstream ss;
-    ss << "drop_parse_error=" << tel_.drop_parse_error.load() << "\n";
-    ss << "drop_filter=" << tel_.drop_filter.load() << "\n";
-    ss << "drop_no_route=" << tel_.drop_no_route.load() << "\n";
-    ss << "drop_tx_error=" << tel_.drop_tx_error.load() << "\n";
-    return ss.str();
+  if (command == "hist") {
+    out << "queue_residence_ns " << tel_.h_queue_ns.Summary() << '\n'
+        << "ingress_to_egress_ns " << tel_.h_processing_ns.Summary() << '\n';
+    return out.str();
   }
-  if (cmd == "hist") {
-    std::ostringstream ss;
-    ss << "parse_ns " << tel_.h_parse_ns.Summary() << "\n";
-    ss << "policy_ns " << tel_.h_policy_ns.Summary() << "\n";
-    ss << "tx_ns " << tel_.h_tx_ns.Summary() << "\n";
-    ss << "e2e_ns " << tel_.h_e2e_ns.Summary() << "\n";
-    return ss.str();
+  if (command == "flows") {
+    size_t count = 10;
+    if (input >> count) count = std::min<size_t>(count, 100);
+    for (const auto& [key, stats] : flows_.TopNByBytes(count))
+      out << IpToString(key.src_ip) << ':' << ntohs(key.src_port) << " -> "
+          << IpToString(key.dst_ip) << ':' << ntohs(key.dst_port)
+          << " proto=" << static_cast<unsigned>(key.proto) << " packets=" << stats.packets
+          << " bytes=" << stats.bytes << '\n';
+    return out.str();
   }
-  if (cmd == "flows") {
-    size_t n = 10;
-    if (iss.good()) iss >> n;
-    auto top = flows_.TopNByBytes(n);
-    std::ostringstream ss;
-    for (const auto& [k, st] : top) {
-      ss << "proto=" << static_cast<unsigned>(k.proto) << " "
-         << IpToString(k.src_ip) << ":" << ntohs(k.src_port) << " -> " << IpToString(k.dst_ip) << ":"
-         << ntohs(k.dst_port) << " bytes=" << st.bytes << " packets=" << st.packets << "\n";
-    }
-    return ss.str();
+  if (command == "routes") {
+    for (const auto& route : cfg_.routes)
+      out << route.dst_cidr << " -> " << route.out_tun << '\n';
+    return out.str();
   }
-  if (cmd == "routes") {
-    // We don't expose internal policy tables yet; just print configured route stanzas.
-    std::ostringstream ss;
-    for (const auto& r : cfg_.routes) {
-      ss << "dst_cidr=" << r.dst_cidr << " out_tun=" << r.out_tun << "\n";
-    }
-    return ss.str();
-  }
-  if (cmd == "quit") {
-    return "bye\n";
-  }
+  if (command == "quit") return "bye\n";
   return "err=unknown_command\n";
 }
 
 void ControlServer::ThreadMain() {
-#if !defined(ROUTELAB_LINUX)
-  return;
-#else
-  if (sock_path_.empty()) return;
-
-  // Remove previous socket.
-  ::unlink(sock_path_.c_str());
-
-  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  if (listen_fd_ < 0) {
-    Log::Warn("event=control_socket_failed err=\"%s\"", std::strerror(errno));
-    return;
-  }
-
-  sockaddr_un addr;
-  std::memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path_.c_str());
-
-  if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-    Log::Warn("event=control_bind_failed path=\"%s\" err=\"%s\"", sock_path_.c_str(), std::strerror(errno));
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-    return;
-  }
-  if (::listen(listen_fd_, 8) < 0) {
-    Log::Warn("event=control_listen_failed err=\"%s\"", std::strerror(errno));
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-    return;
-  }
-
-  Log::Info("event=control_listening path=\"%s\"", sock_path_.c_str());
-
-  while (!stop_.load(std::memory_order_relaxed)) {
-    int cfd = ::accept(listen_fd_, nullptr, nullptr);
-    if (cfd < 0) {
-      if (errno == EINTR) continue;
-      // If Stop() closed listen_fd_, accept will error; exit thread.
-      break;
-    }
-
-    const char* banner = "routelabctl: type 'help'\n";
-    ::write(cfd, banner, std::strlen(banner));
-
-    std::string buf;
-    buf.reserve(1024);
-    char tmp[256];
-    while (true) {
-      int n = static_cast<int>(::read(cfd, tmp, sizeof(tmp)));
+#if defined(ROUTELAB_LINUX)
+  while (!stop_.load() && !stopping_.load()) {
+    pollfd listener{listen_fd_, POLLIN, 0};
+    if (::poll(&listener, 1, 50) <= 0) continue;
+    int client = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (client < 0) continue;
+    std::string buffer;
+    while (!stop_.load() && !stopping_.load() && buffer.size() < 4096) {
+      pollfd reader{client, POLLIN, 0};
+      if (::poll(&reader, 1, 50) <= 0) continue;
+      char chunk[512];
+      const int n = static_cast<int>(::read(client, chunk, sizeof(chunk)));
       if (n <= 0) break;
-      buf.append(tmp, tmp + n);
-      size_t pos = 0;
-      while (true) {
-        auto nl = buf.find('\n', pos);
-        if (nl == std::string::npos) {
-          buf.erase(0, pos);
-          break;
-        }
-        std::string line = buf.substr(pos, nl - pos);
-        pos = nl + 1;
-        auto out = HandleCommand(line);
-        ::write(cfd, out.data(), out.size());
-        if (line == "quit") {
-          ::close(cfd);
-          cfd = -1;
-          break;
-        }
+      buffer.append(chunk, static_cast<size_t>(n));
+      const auto newline = buffer.find('\n');
+      if (newline != std::string::npos) {
+        const auto reply = HandleCommand(buffer.substr(0, newline));
+        (void)::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+        break;
       }
-      if (cfd < 0) break;
     }
-    if (cfd >= 0) ::close(cfd);
+    ::close(client);
   }
 #endif
 }
-
 }  // namespace routelab
